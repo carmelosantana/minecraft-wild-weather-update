@@ -13,11 +13,15 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.util.Vector;
 import org.xpfarm.wildweather.WildWeatherPlugin;
+import org.xpfarm.wildweather.config.PluginConfig;
+import org.xpfarm.wildweather.util.BlockGuard;
+import org.xpfarm.wildweather.util.SphereScan;
 
 import java.time.Duration;
 import java.util.*;
@@ -37,6 +41,8 @@ public class ObsidianStormEvent extends WeatherEvent implements Listener {
     private double currentIntensity;
     private int blocksSpawned;
     private boolean registered = false;
+    private final Deque<CraterJob> craterJobs = new ArrayDeque<>();
+    private BukkitTask craterTask;
 
     public ObsidianStormEvent(WildWeatherPlugin plugin) {
         super(plugin, "Obsidian Storm", plugin.getPluginConfig().getObsidianStormDuration());
@@ -125,13 +131,31 @@ public class ObsidianStormEvent extends WeatherEvent implements Listener {
         plugin.getLogger().info("Obsidian Storm ended. Total blocks spawned: " + blocksSpawned);
     }
 
+    /**
+     * Trigger precondition: a valid impact site under a clear sky. The storm brings its own weather
+     * (it sets the world stormy on start), so it never piggybacks on an existing storm; the natural
+     * trigger loop applies this same rule rather than a separate "must already be raining" check.
+     */
     @Override
     public boolean canTriggerAt(Location location) {
+        World w = location.getWorld();
+        return w != null && !w.hasStorm() && isImpactSite(location);
+    }
+
+    /**
+     * Whether a surface location may receive an impact: allowed biome and altitude, chunk already
+     * loaded. Unlike {@link #canTriggerAt} it ignores the weather — once running, the storm itself
+     * has made the world stormy, and requiring a clear sky here meant no block could ever spawn.
+     */
+    private boolean isImpactSite(Location location) {
+        World w = location.getWorld();
+        if (w == null || !w.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
+            return false;
+        }
         Biome biome = location.getBlock().getBiome();
-        return getAllowedBiomes().contains(biome) && 
+        return getAllowedBiomes().contains(biome) &&
                location.getY() >= plugin.getPluginConfig().getObsidianStormMinAltitude() &&
-               location.getY() <= plugin.getPluginConfig().getObsidianStormMaxAltitude() &&
-               !world.hasStorm(); // Don't trigger during existing storms
+               location.getY() <= plugin.getPluginConfig().getObsidianStormMaxAltitude();
     }
 
     @Override
@@ -288,28 +312,36 @@ public class ObsidianStormEvent extends WeatherEvent implements Listener {
     }
 
     /**
-     * Create a devastating explosion at the impact location
+     * Create a devastating explosion at the impact location. Power is clamped to
+     * {@link PluginConfig#MAX_EXPLOSION_POWER} (and NaN-safe, e.g. a zero max intensity). Block
+     * changes respect {@code protection.*}: nothing is changed in a protected world, and craters are
+     * carved by a {@link CraterJob} in bounded per-tick slices that spare unbreakable blocks and tile
+     * entities and let region plugins veto each slice.
      */
     private void createExplosion(Location location) {
-        // Calculate explosion power based on intensity
-        double basePower = plugin.getPluginConfig().getObsidianStormBasePower();
-        double maxPower = plugin.getPluginConfig().getObsidianStormMaxPower();
-        double power = basePower + ((maxPower - basePower) * (currentIntensity / plugin.getPluginConfig().getObsidianStormMaxIntensity()));
-        
-        // Create the explosion
-        if (plugin.getPluginConfig().getObsidianStormDestroyAllBlocks()) {
-            // Custom explosion that destroys everything
-            createCustomExplosion(location, power);
+        PluginConfig config = plugin.getPluginConfig();
+        double basePower = config.getObsidianStormBasePower();
+        double maxPower = config.getObsidianStormMaxPower();
+        double fraction = currentIntensity / config.getObsidianStormMaxIntensity();
+        double power = PluginConfig.clampPower(basePower + ((maxPower - basePower) * fraction), basePower);
+        boolean fire = config.isObsidianStormFireEffectsEnabled();
+        boolean protectedWorld = BlockGuard.isProtectedWorld(world.getName(), config.getProtectedWorlds());
+
+        if (protectedWorld) {
+            // Visual and knockback only; no block damage, no crater.
+            world.createExplosion(location, (float) power, false, false);
+        } else if (config.getObsidianStormDestroyAllBlocks()) {
+            enqueueCrater(new CraterJob(location, power, (int) (power / 2), true));
+            world.spawnParticle(Particle.EXPLOSION_EMITTER, location, 1);
+            world.spawnParticle(Particle.LARGE_SMOKE, location, 50, power / 2.0, power / 2.0, power / 2.0, 0.1);
         } else {
-            // Standard explosion
-            world.createExplosion(location, (float) power, plugin.getPluginConfig().isObsidianStormFireEffectsEnabled());
+            // Vanilla explosion: the server fires its own explode events for protection plugins.
+            world.createExplosion(location, (float) power, fire);
+            enqueueCrater(new CraterJob(location, power, (int) (power / 2), false));
         }
         
-        // Line crater with obsidian
-        createObsidianCrater(location, (int) (power / 2));
-        
         // Screen shake effect for nearby players
-        if (plugin.getPluginConfig().isObsidianStormScreenShakeEnabled()) {
+        if (config.isObsidianStormScreenShakeEnabled()) {
             createScreenShakeEffect(location, power);
         }
         
@@ -319,64 +351,138 @@ public class ObsidianStormEvent extends WeatherEvent implements Listener {
         world.playSound(location, Sound.BLOCK_ANVIL_LAND, 2.0f, 0.1f);
     }
 
-    /**
-     * Create a custom explosion that destroys all blocks
-     */
-    private void createCustomExplosion(Location center, double power) {
-        int radius = (int) power;
-        
-        for (int x = -radius; x <= radius; x++) {
-            for (int y = -radius; y <= radius; y++) {
-                for (int z = -radius; z <= radius; z++) {
-                    double distance = Math.sqrt(x*x + y*y + z*z);
-                    if (distance <= power) {
-                        Location blockLoc = center.clone().add(x, y, z);
-                        Block block = blockLoc.getBlock();
-                        
-                        if (!block.getType().isAir()) {
-                            // Add fire chance
-                            if (plugin.getPluginConfig().isObsidianStormFireEffectsEnabled() && 
-                                ThreadLocalRandom.current().nextDouble() < plugin.getPluginConfig().getObsidianStormFireSpreadChance()) {
-                                block.setType(Material.FIRE);
-                            } else {
-                                block.setType(Material.AIR);
-                            }
-                        }
-                    }
-                }
+    private void enqueueCrater(CraterJob job) {
+        craterJobs.add(job);
+        if (craterTask == null) {
+            craterTask = Bukkit.getScheduler().runTaskTimer(plugin, this::processCraters, 1L, 1L);
+        }
+    }
+
+    /** Spends this tick's block budget on queued craters; the task stops itself when none remain. */
+    private void processCraters() {
+        int budget = plugin.getPluginConfig().getObsidianStormCraterBlocksPerTick();
+        while (budget > 0 && !craterJobs.isEmpty()) {
+            CraterJob job = craterJobs.peek();
+            budget -= job.process(budget);
+            if (job.isDone()) {
+                craterJobs.poll();
             }
         }
-        
-        // Create visual explosion effect
-        world.spawnParticle(Particle.EXPLOSION_EMITTER, center, 1);
-        world.spawnParticle(Particle.LARGE_SMOKE, center, 50, radius/2.0, radius/2.0, radius/2.0, 0.1);
+        if (craterJobs.isEmpty() && craterTask != null) {
+            craterTask.cancel();
+            craterTask = null;
+        }
     }
 
     /**
-     * Create an obsidian-lined crater at the impact site
+     * One impact's block changes, carved across ticks: first (for {@code destroy_all_blocks}) the
+     * sphere of radius {@code power} — only the offsets inside it, never the bounding cube — then the
+     * obsidian lining one block below the impact. Each slice skips unloaded chunks, unbreakable
+     * blocks and (by default) tile entities, then is announced as a cancellable
+     * {@link BlockExplodeEvent} so region/claim plugins can veto or trim it before anything changes.
      */
-    private void createObsidianCrater(Location center, int radius) {
-        double obsidianChance = plugin.getPluginConfig().getObsidianStormCraterObsidianChance();
-        
-        for (int x = -radius; x <= radius; x++) {
-            for (int z = -radius; z <= radius; z++) {
-                double distance = Math.sqrt(x*x + z*z);
-                if (distance <= radius) {
-                    Location blockLoc = center.clone().add(x, -1, z);
-                    Block block = blockLoc.getBlock();
-                    
-                    // Higher chance for obsidian at crater edges
-                    double chance = distance > radius * 0.7 ? obsidianChance : obsidianChance * 0.5;
-                    
-                    if (ThreadLocalRandom.current().nextDouble() < chance) {
-                        block.setType(Material.OBSIDIAN);
+    private final class CraterJob {
+        private final World craterWorld;
+        private final int cx;
+        private final int cy;
+        private final int cz;
+        private final SphereScan sphere;
+        private final int liningRadius;
+        private final double fireChance;
+        private final double obsidianChance;
+        private int liningX;
+        private int liningZ;
+        private boolean liningDone;
+        private final int[] offset = new int[3];
+
+        CraterJob(Location center, double power, int liningRadius, boolean carve) {
+            PluginConfig config = plugin.getPluginConfig();
+            this.craterWorld = center.getWorld();
+            this.cx = center.getBlockX();
+            this.cy = center.getBlockY();
+            this.cz = center.getBlockZ();
+            this.sphere = carve ? new SphereScan(power) : new SphereScan(-1);
+            this.liningRadius = Math.max(0, liningRadius);
+            this.fireChance = config.isObsidianStormFireEffectsEnabled() ? config.getObsidianStormFireSpreadChance() : 0.0;
+            this.obsidianChance = config.getObsidianStormCraterObsidianChance();
+            this.liningX = -this.liningRadius;
+            this.liningZ = -this.liningRadius;
+        }
+
+        boolean isDone() {
+            return liningDone;
+        }
+
+        /** Examines up to {@code budget} positions; returns how many were examined. */
+        int process(int budget) {
+            PluginConfig config = plugin.getPluginConfig();
+            boolean protectTiles = config.isProtectTileEntities();
+            List<Block> carve = new ArrayList<>();
+            List<Block> line = new ArrayList<>();
+            int examined = 0;
+            while (examined < budget && sphere.next(offset)) {
+                examined++;
+                Block block = loadedBlock(cx + offset[0], cy + offset[1], cz + offset[2]);
+                if (block != null && !block.getType().isAir() && !BlockGuard.isProtected(block, protectTiles)) {
+                    carve.add(block);
+                }
+            }
+            while (examined < budget && sphere.isDone() && !liningDone) {
+                examined++;
+                int x = liningX;
+                int z = liningZ;
+                if (++liningZ > liningRadius) {
+                    liningZ = -liningRadius;
+                    if (++liningX > liningRadius) {
+                        liningDone = true;
+                    }
+                }
+                double distance = Math.sqrt(x * x + z * z);
+                if (distance > liningRadius) {
+                    continue;
+                }
+                // Higher chance for obsidian at crater edges; the centre always gets obsidian.
+                double chance = distance > liningRadius * 0.7 ? obsidianChance : obsidianChance * 0.5;
+                if ((x == 0 && z == 0) || ThreadLocalRandom.current().nextDouble() < chance) {
+                    Block block = loadedBlock(cx + x, cy - 1, cz + z);
+                    if (block != null && !BlockGuard.isProtected(block, protectTiles)) {
+                        line.add(block);
                     }
                 }
             }
+            apply(carve, false);
+            apply(line, true);
+            return examined;
         }
-        
-        // Always place obsidian at center
-        center.clone().add(0, -1, 0).getBlock().setType(Material.OBSIDIAN);
+
+        private Block loadedBlock(int x, int y, int z) {
+            if (!craterWorld.isChunkLoaded(x >> 4, z >> 4)) {
+                return null;
+            }
+            return craterWorld.getBlockAt(x, y, z);
+        }
+
+        private void apply(List<Block> blocks, boolean lining) {
+            if (blocks.isEmpty()) {
+                return;
+            }
+            Block origin = craterWorld.getBlockAt(cx, cy, cz);
+            BlockExplodeEvent event = new BlockExplodeEvent(origin, origin.getState(), blocks, 0.0f,
+                    ExplosionResult.DESTROY);
+            Bukkit.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                return;
+            }
+            for (Block block : event.blockList()) {
+                if (lining) {
+                    block.setType(Material.OBSIDIAN);
+                } else if (fireChance > 0.0 && ThreadLocalRandom.current().nextDouble() < fireChance) {
+                    block.setType(Material.FIRE);
+                } else {
+                    block.setType(Material.AIR);
+                }
+            }
+        }
     }
 
     /**
@@ -415,11 +521,14 @@ public class ObsidianStormEvent extends WeatherEvent implements Listener {
         for (int attempts = 0; attempts < 10; attempts++) {
             int x = centerLocation.getBlockX() + ThreadLocalRandom.current().nextInt(-radius, radius + 1);
             int z = centerLocation.getBlockZ() + ThreadLocalRandom.current().nextInt(-radius, radius + 1);
+            if (!world.isChunkLoaded(x >> 4, z >> 4)) {
+                continue; // never load a chunk to pick an impact site
+            }
             
             // Find surface level
             Location testLoc = new Location(world, x, world.getHighestBlockYAt(x, z), z);
             
-            if (canTriggerAt(testLoc)) {
+            if (isImpactSite(testLoc)) {
                 return testLoc;
             }
         }

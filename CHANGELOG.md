@@ -2,6 +2,32 @@
 
 All notable changes to Wild Weather Update are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Obsidian Storm craters and lining no longer replace bedrock, barriers, portal frames, command
+  blocks or other unbreakable blocks, nor tile entities (chests, furnaces, hoppers, signs, spawners)
+  unless `protection.protect_tile_entities` is turned off. Each crater slice is announced as a
+  cancellable `BlockExplodeEvent`, so region/claim plugins can veto or trim it.
+- Monsoon flooding and Obsidian Storm leave worlds listed in `protection.protected_worlds` untouched.
+- Triggering the same event type again no longer reuses (and corrupts) the running instance's task
+  handles: events are registered as factories and every trigger builds a fresh instance.
+- Obsidian Storm can now trigger naturally (the trigger loop no longer demands an existing storm
+  that the event itself forbids), and a running storm actually spawns impacts (impact sites no
+  longer require a clear sky that the storm had just replaced).
+- `/weather debug monsoon` reports flooded blocks from the running monsoon.
+
+### Changed
+
+- Monsoon flooding examines at most `performance.flood_candidates_per_run` (default 64) columns per
+  run, in a shuffled order that resumes where the previous run stopped, instead of scanning up to
+  all 16,641 columns from the same corner. Columns, drainage and impact sites in unloaded chunks
+  are skipped rather than loaded.
+- Explosion power is clamped to a hard maximum of 16. Custom craters iterate only the sphere and are
+  carved over several ticks (`obsidian_storm.explosion.blocks_per_tick`, default 1024).
+- The once-per-second event ticker does nothing while no weather event is active.
+
 ## 1.0.2 - 2026-07-20
 
 ### Fixed

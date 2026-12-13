@@ -10,6 +10,7 @@ import org.xpfarm.wildweather.events.WeatherEvent;
 
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 
 /**
  * Manages all weather events and their lifecycle
@@ -17,13 +18,13 @@ import java.util.concurrent.ThreadLocalRandom;
 public class WeatherManager {
     
     private final WildWeatherPlugin plugin;
-    private final Map<String, WeatherEvent> registeredEvents;
+    private final EventRegistry<WeatherEvent> registeredEvents;
     private final Set<WeatherEvent> activeEvents;
     private final Map<String, Long> lastTriggerTimes;
 
     public WeatherManager(WildWeatherPlugin plugin) {
         this.plugin = plugin;
-        this.registeredEvents = new HashMap<>();
+        this.registeredEvents = new EventRegistry<>();
         this.activeEvents = new HashSet<>();
         this.lastTriggerTimes = new HashMap<>();
         
@@ -31,11 +32,25 @@ public class WeatherManager {
     }
 
     /**
-     * Register a weather event
+     * Register a weather event type by factory. Every trigger builds a fresh instance, so two runs of
+     * the same type never share (and overwrite) task handles. One extra instance is built now as the
+     * never-started prototype used for read-only checks (name, trigger chance, location rules).
+     * @param factory Builds a new, not-yet-started event
+     */
+    public void registerEvent(Supplier<? extends WeatherEvent> factory) {
+        WeatherEvent prototype = factory.get();
+        registeredEvents.register(prototype.getName(), factory, prototype);
+        plugin.getLogger().info("Registered weather event: " + prototype.getName());
+    }
+
+    /**
+     * Register a single event instance (kept for API compatibility). The instance is reused, so it
+     * can only run once at a time: a trigger while it is still active is refused. Prefer
+     * {@link #registerEvent(Supplier)}.
      * @param event The weather event to register
      */
     public void registerEvent(WeatherEvent event) {
-        registeredEvents.put(event.getName().toLowerCase(), event);
+        registeredEvents.register(event.getName(), () -> event, event);
         plugin.getLogger().info("Registered weather event: " + event.getName());
     }
 
@@ -44,10 +59,12 @@ public class WeatherManager {
      * @param eventName The name of the event to unregister
      */
     public void unregisterEvent(String eventName) {
-        WeatherEvent event = registeredEvents.remove(eventName.toLowerCase());
-        if (event != null && event.isActive()) {
-            event.end();
-            activeEvents.remove(event);
+        registeredEvents.remove(eventName);
+        for (WeatherEvent event : new ArrayList<>(activeEvents)) {
+            if (event.getName().equalsIgnoreCase(eventName)) {
+                event.end();
+                activeEvents.remove(event);
+            }
         }
     }
 
@@ -58,7 +75,7 @@ public class WeatherManager {
      * @return true if the event was triggered successfully
      */
     public boolean triggerEvent(String eventName, Location location) {
-        WeatherEvent prototype = registeredEvents.get(eventName.toLowerCase());
+        WeatherEvent prototype = registeredEvents.prototype(eventName);
         if (prototype == null) {
             return false;
         }
@@ -76,7 +93,7 @@ public class WeatherManager {
         }
 
         // Create a new instance of the event (clone the prototype)
-        WeatherEvent newEvent = createEventInstance(prototype, location);
+        WeatherEvent newEvent = createEventInstance(eventName);
         if (newEvent == null) {
             return false;
         }
@@ -101,7 +118,7 @@ public class WeatherManager {
      * @return true if the event was triggered successfully
      */
     public boolean forceEvent(String eventName, Location location) {
-        WeatherEvent prototype = registeredEvents.get(eventName.toLowerCase());
+        WeatherEvent prototype = registeredEvents.prototype(eventName);
         if (prototype == null) {
             return false;
         }
@@ -116,7 +133,7 @@ public class WeatherManager {
         plugin.getLogger().info("Force triggering " + eventName + " (bypassing conditions)");
 
         // Create a new instance of the event (clone the prototype)
-        WeatherEvent newEvent = createEventInstance(prototype, location);
+        WeatherEvent newEvent = createEventInstance(eventName);
         if (newEvent == null) {
             return false;
         }
@@ -216,7 +233,7 @@ public class WeatherManager {
      */
     private void checkWorldForTriggers(World world) {
         // Check each registered event
-        for (WeatherEvent prototype : registeredEvents.values()) {
+        for (WeatherEvent prototype : registeredEvents.prototypes()) {
             String eventName = prototype.getName().toLowerCase();
             
             // Check cooldown
@@ -267,11 +284,9 @@ public class WeatherManager {
      * @return true if the event should trigger
      */
     private boolean shouldTriggerEvent(WeatherEvent event, World world) {
-        // Basic weather condition check
-        if (!world.hasStorm()) {
-            return false; // Most events require existing rain
-        }
-        
+        // Weather preconditions live in each event's canTriggerAt (Monsoon needs rain, Obsidian Storm
+        // needs a clear sky), checked by findTriggerLocation; a global "must be raining" gate here
+        // made Obsidian Storm impossible to trigger naturally.
         // Random chance check
         double triggerChance = event.getTriggerChance();
         return ThreadLocalRandom.current().nextDouble() < triggerChance;
@@ -301,6 +316,9 @@ public class WeatherManager {
             int offsetZ = ThreadLocalRandom.current().nextInt(-searchRadius, searchRadius + 1);
             
             Location testLoc = playerLoc.clone().add(offsetX, 0, offsetZ);
+            if (!world.isChunkLoaded(testLoc.getBlockX() >> 4, testLoc.getBlockZ() >> 4)) {
+                continue; // never load a chunk to search for a trigger site
+            }
             testLoc.setY(world.getHighestBlockYAt(testLoc));
             
             if (event.canTriggerAt(testLoc)) {
@@ -317,12 +335,16 @@ public class WeatherManager {
      * @param location The location where it will be triggered
      * @return A new event instance or null if creation failed
      */
-    private WeatherEvent createEventInstance(WeatherEvent prototype, Location location) {
+    private WeatherEvent createEventInstance(String eventName) {
         try {
-            // For now, we'll use the prototype directly
-            // In a more complex system, you might want to clone the event
-            return prototype;
-        } catch (Exception e) {
+            WeatherEvent event = registeredEvents.create(eventName);
+            if (event != null && event.isActive()) {
+                // Only a legacy single-instance registration can hand back a running event.
+                plugin.getLogger().info("Cannot trigger " + eventName + ": that event instance is already running");
+                return null;
+            }
+            return event;
+        } catch (RuntimeException e) {
             plugin.getLogger().severe("Failed to create event instance: " + e.getMessage());
             return null;
         }
@@ -335,19 +357,16 @@ public class WeatherManager {
         new BukkitRunnable() {
             @Override
             public void run() {
-                // Tick all active events
-                Set<WeatherEvent> eventsToRemove = new HashSet<>();
-                
-                for (WeatherEvent event : activeEvents) {
+                if (activeEvents.isEmpty()) {
+                    return; // nothing running: no allocation, no work
+                }
+                // Tick all active events (copy: an event may end and be removed mid-pass)
+                for (WeatherEvent event : new ArrayList<>(activeEvents)) {
                     if (event.isActive()) {
                         event.tick();
-                    } else {
-                        eventsToRemove.add(event);
                     }
                 }
-                
-                // Remove inactive events
-                activeEvents.removeAll(eventsToRemove);
+                activeEvents.removeIf(event -> !event.isActive());
             }
         }.runTaskTimer(plugin, 20L, 20L); // Run every second
     }
@@ -359,7 +378,7 @@ public class WeatherManager {
      * @return Set of registered event names
      */
     public Set<String> getRegisteredEventNames() {
-        return new HashSet<>(registeredEvents.keySet());
+        return registeredEvents.names();
     }
 
     /**
@@ -376,7 +395,7 @@ public class WeatherManager {
      * @return The weather event or null if not found
      */
     public WeatherEvent getRegisteredEvent(String eventName) {
-        return registeredEvents.get(eventName.toLowerCase());
+        return registeredEvents.prototype(eventName);
     }
 
     /**
@@ -420,13 +439,13 @@ public class WeatherManager {
      * @return true if the event was started successfully
      */
     public boolean forceEventAtPlayer(WeatherEvent event, Player player) {
-        if (activeEvents.size() >= plugin.getPluginConfig().getMaxConcurrentEvents()) {
+        if (activeEvents.size() >= plugin.getPluginConfig().getMaxConcurrentEvents() || event.isActive()) {
             return false;
         }
 
         activeEvents.add(event);
         event.start(player.getWorld(), player.getLocation());
-        lastTriggerTimes.put(event.getName(), System.currentTimeMillis());
+        lastTriggerTimes.put(event.getName().toLowerCase(), System.currentTimeMillis());
         
         plugin.getLogger().info("Forced weather event: " + event.getName() + " at player " + player.getName());
         return true;
@@ -439,13 +458,13 @@ public class WeatherManager {
      * @return true if the event was started successfully
      */
     public boolean forceEvent(WeatherEvent event, Location location) {
-        if (activeEvents.size() >= plugin.getPluginConfig().getMaxConcurrentEvents()) {
+        if (activeEvents.size() >= plugin.getPluginConfig().getMaxConcurrentEvents() || event.isActive()) {
             return false;
         }
 
         activeEvents.add(event);
         event.start(location.getWorld(), location);
-        lastTriggerTimes.put(event.getName(), System.currentTimeMillis());
+        lastTriggerTimes.put(event.getName().toLowerCase(), System.currentTimeMillis());
         
         plugin.getLogger().info("Forced weather event: " + event.getName() + " at location " + 
                                location.getBlockX() + ", " + location.getBlockZ());

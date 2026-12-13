@@ -301,7 +301,6 @@ public class WeatherCommand implements CommandExecutor, TabCompleter {
         
         WeatherEvent monsoonPrototype = plugin.getWeatherManager().getRegisteredEvent("monsoon");
         if (monsoonPrototype instanceof MonsoonEvent) {
-            MonsoonEvent monsoon = (MonsoonEvent) monsoonPrototype;
             
             sender.sendMessage(Component.text("Enabled: ", NamedTextColor.AQUA)
                 .append(Component.text(plugin.getPluginConfig().isMonsoonEnabled() ? "Yes" : "No", NamedTextColor.WHITE)));
@@ -314,10 +313,13 @@ public class WeatherCommand implements CommandExecutor, TabCompleter {
             sender.sendMessage(Component.text("Min Altitude: ", NamedTextColor.AQUA)
                 .append(Component.text(plugin.getPluginConfig().getMonsoonMinBiomeAltitude() + "", NamedTextColor.WHITE)));
             
-            if (monsoon.isActive()) {
-                Map<String, Object> floodInfo = monsoon.getFloodingInfo();
-                sender.sendMessage(Component.text("Flooded Blocks: ", NamedTextColor.AQUA)
-                    .append(Component.text(floodInfo.get("floodedBlocks").toString(), NamedTextColor.WHITE)));
+            // The registered prototype never runs; report on the live instance(s), if any.
+            for (WeatherEvent active : plugin.getWeatherManager().getActiveEvents()) {
+                if (active instanceof MonsoonEvent running && running.isActive()) {
+                    Map<String, Object> floodInfo = running.getFloodingInfo();
+                    sender.sendMessage(Component.text("Flooded Blocks: ", NamedTextColor.AQUA)
+                        .append(Component.text(floodInfo.get("floodedBlocks").toString(), NamedTextColor.WHITE)));
+                }
             }
         }
     }

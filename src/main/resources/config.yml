@@ -53,11 +53,12 @@ obsidian_storm:
     base_frequency: 3 # Base blocks per minute at intensity 1
     max_frequency: 15 # Maximum blocks per minute at max intensity
   explosion:
-    base_power: 8.0 # TNT equivalent explosion power
-    max_power: 16.0 # Maximum explosion power at max intensity
+    base_power: 8.0 # TNT equivalent explosion power (clamped to 0-16)
+    max_power: 16.0 # Maximum explosion power at max intensity (hard maximum 16)
     crater_obsidian_chance: 0.8 # Chance for crater blocks to be obsidian
     fire_spread_chance: 0.6 # Chance to start fires in blast zone
-    destroy_all_blocks: true # Whether explosion destroys all blocks
+    destroy_all_blocks: true # Whether explosion destroys all blocks (still spares protected blocks, see protection)
+    blocks_per_tick: 1024 # Crater blocks examined per tick; a big crater is carved over several ticks
   intensity:
     min: 1
     max: 5
@@ -85,6 +86,20 @@ flooding:
 
 # Performance settings
 performance:
-  max_blocks_per_tick: 50
+  max_blocks_per_tick: 50 # Max flood water placements per monsoon flooding run
+  flood_candidates_per_run: 64 # Columns a flooding run examines (flooded or not); bounds its CPU cost
   async_processing: true
   cache_biome_checks: true
+
+# Block protection. Weather is natural (no player caused it), so it cannot ask claim plugins about a
+# player; instead:
+#  - Unbreakable blocks (bedrock, barriers, portal frames, command blocks...) are never changed.
+#  - Crater changes are announced as a cancellable block-explode event first, so region/claim
+#    plugins that protect against explosions can veto or trim them.
+#  - Chunks are never loaded just to flood or crater them.
+protection:
+  # Worlds where weather never changes blocks (effects, sounds and the weather itself still run).
+  # Example: [world_spawn, creative]
+  protected_worlds: []
+  # Spare tile entities (chests, furnaces, hoppers, signs, spawners...) from flooding and craters.
+  protect_tile_entities: true

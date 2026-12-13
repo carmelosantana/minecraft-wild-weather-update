@@ -8,6 +8,9 @@ import org.bukkit.block.data.Levelled;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.xpfarm.wildweather.WildWeatherPlugin;
+import org.xpfarm.wildweather.config.PluginConfig;
+import org.xpfarm.wildweather.util.BlockGuard;
+import org.xpfarm.wildweather.util.FloodCursor;
 import org.xpfarm.wildweather.util.FloodingUtils;
 
 import java.util.*;
@@ -23,6 +26,12 @@ public class MonsoonEvent extends WeatherEvent {
     private BukkitRunnable drainageTask;
     private BukkitRunnable floodingTask;
     private BukkitRunnable effectsTask;
+
+    /** Half-width (blocks) of the square around the centre that a monsoon floods. */
+    private static final int FLOOD_RADIUS = 64;
+
+    /** Shuffled, resumable walk over the flood area's columns; created on the first run. */
+    private FloodCursor floodCursor;
     
     public MonsoonEvent(WildWeatherPlugin plugin) {
         super(plugin, "Monsoon", plugin.getPluginConfig().getMonsoonDuration());
@@ -137,27 +146,50 @@ public class MonsoonEvent extends WeatherEvent {
                     return;
                 }
                 
-                int radius = 64; // Flooding radius around center
-                int blocksProcessed = 0;
-                int maxBlocks = plugin.getPluginConfig().getMaxBlocksPerTick();
-                
-                for (int x = centerLocation.getBlockX() - radius; x <= centerLocation.getBlockX() + radius && blocksProcessed < maxBlocks; x++) {
-                    for (int z = centerLocation.getBlockZ() - radius; z <= centerLocation.getBlockZ() + radius && blocksProcessed < maxBlocks; z++) {
-                        Location loc = new Location(world, x, centerLocation.getY(), z);
-                        
-                        // Check if location is suitable for flooding
-                        if (FloodingUtils.canFloodLocation(loc, plugin.getPluginConfig())) {
-                            if (ThreadLocalRandom.current().nextDouble() < plugin.getPluginConfig().getWaterSpreadChance()) {
-                                createFloodWater(loc);
-                                blocksProcessed++;
-                            }
-                        }
-                    }
-                }
+                runFloodingPass();
             }
         };
         
         floodingTask.runTaskTimer(plugin, 20L, 40L); // Run every 2 seconds
+    }
+
+    /**
+     * One flooding run. Every examined column counts against
+     * {@code performance.flood_candidates_per_run} (placements are separately capped by
+     * {@code performance.max_blocks_per_tick}), and the {@link FloodCursor} resumes where the last
+     * run stopped in a shuffled order, so a run never sweeps all 16,641 columns from the same corner.
+     * Columns in unloaded chunks are skipped without loading them.
+     */
+    private void runFloodingPass() {
+        PluginConfig config = plugin.getPluginConfig();
+        if (BlockGuard.isProtectedWorld(world.getName(), config.getProtectedWorlds())) {
+            return;
+        }
+        if (floodCursor == null) {
+            floodCursor = new FloodCursor(FLOOD_RADIUS * 2 + 1, new Random());
+        }
+        int candidates = config.getFloodCandidatesPerRun();
+        int maxPlacements = config.getMaxBlocksPerTick();
+        double spreadChance = config.getWaterSpreadChance();
+        int originX = centerLocation.getBlockX() - FLOOD_RADIUS;
+        int originZ = centerLocation.getBlockZ() - FLOOD_RADIUS;
+        int placed = 0;
+        for (int i = 0; i < candidates && placed < maxPlacements; i++) {
+            int cell = floodCursor.next();
+            int x = originX + floodCursor.x(cell);
+            int z = originZ + floodCursor.z(cell);
+            if (!world.isChunkLoaded(x >> 4, z >> 4)) {
+                continue;
+            }
+            // Roll the spread chance before the height probe, so rejected columns cost nothing.
+            if (ThreadLocalRandom.current().nextDouble() >= spreadChance) {
+                continue;
+            }
+            Location loc = new Location(world, x, centerLocation.getY(), z);
+            if (FloodingUtils.canFloodLocation(loc, config) && createFloodWater(loc)) {
+                placed++;
+            }
+        }
     }
 
     /**
@@ -212,25 +244,27 @@ public class MonsoonEvent extends WeatherEvent {
     /**
      * Create flood water at the specified location
      */
-    private void createFloodWater(Location location) {
+    private boolean createFloodWater(Location location) {
         Block block = FloodingUtils.findSuitableFloodBlock(location);
-        if (block == null) return;
+        if (block == null) return false;
         
         Location floodLoc = block.getLocation();
-        
-        // Store original state if not already stored
+        Integer original = null;
         if (!originalWaterLevels.containsKey(floodLoc)) {
-            if (block.getType() == Material.WATER) {
-                Levelled waterData = (Levelled) block.getBlockData();
-                originalWaterLevels.put(floodLoc, waterData.getLevel());
-            } else {
-                originalWaterLevels.put(floodLoc, -1); // Indicates no water originally
-            }
+            original = block.getType() == Material.WATER
+                    ? ((Levelled) block.getBlockData()).getLevel()
+                    : -1; // Indicates no water originally
         }
         
-        // Add or increase water level
-        FloodingUtils.addFloodWater(block, plugin.getPluginConfig());
+        // Add or increase water level (refused for protected blocks and worlds)
+        if (!FloodingUtils.addFloodWater(block, plugin.getPluginConfig())) {
+            return false;
+        }
+        if (original != null) {
+            originalWaterLevels.put(floodLoc, original);
+        }
         floodedBlocks.add(floodLoc);
+        return true;
     }
 
     /**
@@ -245,6 +279,9 @@ public class MonsoonEvent extends WeatherEvent {
         
         while (iterator.hasNext() && drained < blocksToDrain) {
             Location floodLoc = iterator.next();
+            if (!world.isChunkLoaded(floodLoc.getBlockX() >> 4, floodLoc.getBlockZ() >> 4)) {
+                continue; // drain it once its chunk is loaded again; never force a load
+            }
             Block block = floodLoc.getBlock();
             
             if (FloodingUtils.drainFloodWater(block, originalWaterLevels.get(floodLoc))) {

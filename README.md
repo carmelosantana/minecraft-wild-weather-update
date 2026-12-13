@@ -80,9 +80,24 @@ obsidian_storm:
   cooldown_hours: 168  # 1 week cooldown
   explosion:
     base_power: 8.0
-    max_power: 16.0
+    max_power: 16.0          # hard maximum 16
     destroy_all_blocks: true
+    blocks_per_tick: 1024    # craters are carved over several ticks
 ```
+
+### Protection and Performance
+```yaml
+protection:
+  protected_worlds: []         # worlds where weather never changes blocks
+  protect_tile_entities: true  # spare chests, furnaces, hoppers, signs, spawners...
+performance:
+  max_blocks_per_tick: 50        # flood placements per flooding run
+  flood_candidates_per_run: 64   # columns examined per flooding run
+```
+
+Weather never changes unbreakable blocks (bedrock, barriers, portal frames, command blocks) and
+never loads a chunk to flood or crater it. Crater changes are announced as a cancellable
+block-explode event first, so region/claim plugins that block explosions can veto them.
 
 ## Permissions
 

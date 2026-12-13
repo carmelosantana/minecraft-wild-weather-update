@@ -2,6 +2,7 @@ package org.xpfarm.wildweather.util;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.Levelled;
@@ -19,22 +20,38 @@ public class FloodingUtils {
      * @return true if the location can be flooded
      */
     public static boolean canFloodLocation(Location location, PluginConfig config) {
-        Block block = location.getBlock();
-        
-        // Check if the location is suitable for flooding
-        if (!isFloodableArea(block)) {
-            return false;
-        }
-        
-        // Check altitude constraints
+        // Cheapest checks first: altitude, then loaded chunks (never load one; the elevation probe
+        // reaches ELEVATION_PROBE blocks out), then biome, then the block, then the height probe.
         if (location.getY() < config.getMonsoonMinBiomeAltitude()) {
             return false;
         }
-        
-        // Check if we're in a valid biome
-        return config.getMonsoonEnabledBiomes().contains(
-            block.getBiome().name().toLowerCase()
-        );
+        World world = location.getWorld();
+        if (world == null || !isAreaLoaded(world, location.getBlockX(), location.getBlockZ(), ELEVATION_PROBE)) {
+            return false;
+        }
+        Block block = location.getBlock();
+        if (!config.getMonsoonEnabledBiomes().contains(block.getBiome().name().toLowerCase())) {
+            return false;
+        }
+        return isFloodableArea(block);
+    }
+
+    /** How far (blocks) the low-elevation probe and the flood-block search reach from a column. */
+    static final int ELEVATION_PROBE = 3;
+
+    /**
+     * Whether every chunk touched by the square of half-width {@code reach} around {@code (x, z)} is
+     * loaded, so later block/height lookups there cannot trigger a synchronous chunk load.
+     */
+    public static boolean isAreaLoaded(World world, int x, int z, int reach) {
+        for (int cx = (x - reach) >> 4; cx <= (x + reach) >> 4; cx++) {
+            for (int cz = (z - reach) >> 4; cz <= (z + reach) >> 4; cz++) {
+                if (!world.isChunkLoaded(cx, cz)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -71,6 +88,10 @@ public class FloodingUtils {
      * @return true if water was added
      */
     public static boolean addFloodWater(Block block, PluginConfig config) {
+        if (BlockGuard.isProtectedWorld(block.getWorld().getName(), config.getProtectedWorlds())
+                || BlockGuard.isProtected(block, config.isProtectTileEntities())) {
+            return false;
+        }
         if (block.getType() == Material.AIR) {
             // Place new water
             block.setType(Material.WATER);

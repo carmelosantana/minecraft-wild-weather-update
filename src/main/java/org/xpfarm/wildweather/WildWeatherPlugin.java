@@ -81,11 +81,11 @@ public final class WildWeatherPlugin extends JavaPlugin {
      * Register all weather events
      */
     private void registerWeatherEvents() {
-        weatherManager.registerEvent(new MonsoonEvent(this));
+        weatherManager.registerEvent(() -> new MonsoonEvent(this));
         
         // Register Obsidian Storm if enabled
         if (pluginConfig.isObsidianStormEnabled()) {
-            weatherManager.registerEvent(new ObsidianStormEvent(this));
+            weatherManager.registerEvent(() -> new ObsidianStormEvent(this));
         }
         
         getLogger().info("Registered weather events: Monsoon" + 
